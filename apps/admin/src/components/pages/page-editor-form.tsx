@@ -153,9 +153,11 @@ export function PageEditorForm({
     }
   }
 
+  const childCount = `Child pages (including nested pages): ${blockedParentIds.size}.`;
+
   async function handleDelete() {
     if (!onDelete) return;
-    if (!window.confirm('Delete this page? This cannot be undone.')) return;
+    if (!window.confirm(`Delete this page? This cannot be undone.\n${childCount}`)) return;
     setDeleting(true);
     setError(null);
     try {
@@ -171,7 +173,7 @@ export function PageEditorForm({
     const archived = form.status === 'archived';
     const message = archived
       ? 'Move this page back to drafts?'
-      : 'Archive this page? It stays in the admin and is removed from the public site.';
+      : `Archive this page? It stays in the admin and is removed from the public site.\n${childCount}`;
     if (!window.confirm(message)) return;
     setArchiving(true);
     setError(null);

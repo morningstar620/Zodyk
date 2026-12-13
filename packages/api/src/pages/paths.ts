@@ -6,13 +6,14 @@ export type PagePathNode = PagePathSource & {
   title: string;
   slug: string;
   status: string;
+  scheduledAt?: Date | null;
   parentId: string | null;
 };
 
 export async function loadPagePathNodes(): Promise<PagePathNode[]> {
   const { Page } = getModels();
   const docs = await Page.find({ tenantId: DEFAULT_TENANT_ID })
-    .select('slug title parentId status updatedAt')
+    .select('slug title parentId status scheduledAt updatedAt')
     .sort({ updatedAt: -1 })
     .lean();
 
@@ -21,6 +22,7 @@ export async function loadPagePathNodes(): Promise<PagePathNode[]> {
     slug: doc.slug,
     title: doc.title,
     status: doc.status,
+    scheduledAt: doc.scheduledAt,
     parentId: doc.parentId ? doc.parentId.toString() : null,
   }));
 }

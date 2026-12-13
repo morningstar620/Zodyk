@@ -1,4 +1,5 @@
 import {
+  collectDescendantIds,
   createPageSchema,
   DEFAULT_TENANT_ID,
   normalizePublication,
@@ -35,7 +36,7 @@ import { Types } from 'mongoose';
 import { presentRevisionDetail, presentRevisionList } from '../revisions/present';
 import { invalidateCatalogCache } from '../themes/catalog-cache';
 import { invalidateWebsiteCache } from '../website-cache';
-import { loadPagePathNodes, publicPathFor } from './paths';
+import { loadPagePathNodes, publicPathFor, type PagePathNode } from './paths';
 
 const PUBLISHING_PAGE_STATUSES = new Set(['published', 'scheduled']);
 
@@ -150,12 +151,60 @@ async function rememberPage(
   });
 }
 
-async function requireParent(pageId: string | null, parentId: string | null) {
-  if (!parentId) return;
-  if (!Types.ObjectId.isValid(parentId)) throw new AuthError('Invalid parent page', 400);
+type PageAvailability = { status: string; scheduledAt?: Date | string | null };
+
+// Use negative infinity for an already public page and positive infinity for an unavailable page.
+function liveTime(page: PageAvailability): number {
+  if (page.status === 'published') return -Infinity;
+  if (page.status === 'scheduled' && page.scheduledAt) {
+    const time = new Date(page.scheduledAt).getTime();
+    if (Number.isFinite(time)) return time;
+  }
+  return Infinity;
+}
+
+function requireDescendantsStayAvailable(
+  pageId: string,
+  availability: PageAvailability,
+  nodes: readonly PagePathNode[],
+) {
+  const descendantIds = collectDescendantIds(nodes, pageId);
+  const time = liveTime(availability);
+  const unavailable = nodes.some((node) =>
+    node.id !== pageId && descendantIds.has(node.id) &&
+    PUBLISHING_PAGE_STATUSES.has(node.status) && (time === Infinity || liveTime(node) < time),
+  );
+  if (unavailable) {
+    throw new AuthError('Move, unpublish or reschedule published and scheduled child pages first', 409);
+  }
+}
+
+async function requirePagePlacement(
+  pageId: string | null,
+  parentId: string | null,
+  availability: PageAvailability,
+) {
+  if (!parentId && !pageId) return;
+  if (parentId && !Types.ObjectId.isValid(parentId)) {
+    throw new AuthError('Invalid parent page', 400);
+  }
   const nodes = await loadPagePathNodes();
   const error = pageParentError(pageId, parentId, nodes);
   if (error) throw new AuthError(error, 400);
+
+  if (PUBLISHING_PAGE_STATUSES.has(availability.status)) {
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    const time = liveTime(availability);
+    if (time === Infinity) throw new AuthError('A valid schedule is required', 400);
+    for (let ancestorId = parentId; ancestorId;) {
+      const ancestor = byId.get(ancestorId);
+      if (!ancestor || liveTime(ancestor) > time) {
+        throw new AuthError('Publish or schedule all parent pages to go live first or at the same time', 400);
+      }
+      ancestorId = ancestor.parentId;
+    }
+  }
+  if (pageId) requireDescendantsStayAvailable(pageId, availability, nodes);
 }
 
 function applyPublication(
@@ -264,13 +313,13 @@ export async function createPage(session: AuthSession | null, body: unknown, ip?
 
   const existing = await Page.findOne({ slug: input.slug, tenantId: DEFAULT_TENANT_ID });
   if (existing) throw new AuthError('Page slug already exists', 409);
-  await requireParent(null, input.parentId ?? null);
 
   const publication = normalizePublication({
     status: input.status,
     publishedAt: input.publishedAt,
     scheduledAt: input.scheduledAt,
   });
+  await requirePagePlacement(null, input.parentId ?? null, publication);
 
   const item = await Page.create({
     title: input.title,
@@ -332,6 +381,20 @@ export async function updatePage(
   if (!item) throw new AuthError('Page not found', 404);
   assertCanUpdatePage(authSession, item);
 
+  const changesPublication =
+    input.status !== undefined || input.publishedAt !== undefined || input.scheduledAt !== undefined;
+  const next = changesPublication
+    ? normalizePublication({
+        status: (input.status ?? item.status) as PageStatus,
+        publishedAt: input.publishedAt === undefined ? item.publishedAt?.toISOString() : input.publishedAt,
+        scheduledAt: input.scheduledAt === undefined ? item.scheduledAt?.toISOString() : input.scheduledAt,
+      })
+    : null;
+  if (input.parentId !== undefined || next) {
+    const parentId = input.parentId === undefined ? item.parentId?.toString() ?? null : input.parentId;
+    await requirePagePlacement(item._id.toString(), parentId, next ?? item);
+  }
+
   if (input.slug && input.slug !== item.slug) {
     const existing = await Page.findOne({ slug: input.slug, tenantId: DEFAULT_TENANT_ID });
     if (existing) throw new AuthError('Page slug already exists', 409);
@@ -342,7 +405,6 @@ export async function updatePage(
   if (input.title !== undefined) item.title = input.title;
   if (input.handle !== undefined) item.handle = input.handle;
   if (input.parentId !== undefined) {
-    await requireParent(id, input.parentId);
     if (input.parentId) item.set('parentId', new Types.ObjectId(input.parentId));
     else unset.parentId = 1;
   }
@@ -352,28 +414,7 @@ export async function updatePage(
   }
   if (input.body !== undefined) item.body = input.body;
   if (input.seo !== undefined) item.seo = input.seo;
-  if (
-    input.status !== undefined ||
-    input.publishedAt !== undefined ||
-    input.scheduledAt !== undefined
-  ) {
-    const next = normalizePublication({
-      status: (input.status ?? item.status) as PageStatus,
-      publishedAt:
-        input.publishedAt === undefined
-          ? item.publishedAt
-            ? item.publishedAt.toISOString()
-            : null
-          : input.publishedAt,
-      scheduledAt:
-        input.scheduledAt === undefined
-          ? item.scheduledAt
-            ? item.scheduledAt.toISOString()
-            : null
-          : input.scheduledAt,
-    });
-    applyPublication(item, next, unset);
-  }
+  if (next) applyPublication(item, next, unset);
   item.updatedBy = authSession.userId as unknown as typeof item.updatedBy;
 
   await item.save();
@@ -414,6 +455,12 @@ export async function deletePage(session: AuthSession | null, id: string, ip?: s
   await connect();
   const { Page } = getModels();
 
+  const pageId = Types.ObjectId.isValid(id) ? new Types.ObjectId(id).toHexString() : id;
+  const nodes = await loadPagePathNodes();
+  if (nodes.some((node) => node.id === pageId) && nodes.some((node) => node.parentId === pageId)) {
+    throw new AuthError('Move or delete the child pages before deleting their parent', 409);
+  }
+
   const item = await Page.findOneAndDelete({ _id: id, tenantId: DEFAULT_TENANT_ID });
   if (!item) throw new AuthError('Page not found', 404);
   await deleteContentRevisions('page', id);
@@ -438,6 +485,8 @@ export async function archivePage(session: AuthSession | null, id: string, ip?: 
   const { Page } = getModels();
   const item = await Page.findOne({ _id: id, tenantId: DEFAULT_TENANT_ID });
   if (!item) throw new AuthError('Page not found', 404);
+
+  requireDescendantsStayAvailable(item._id.toString(), { status: 'archived' }, await loadPagePathNodes());
 
   item.status = 'archived';
   const unset: Record<string, 1> = { scheduledAt: 1 };
@@ -466,6 +515,8 @@ export async function unarchivePage(session: AuthSession | null, id: string, ip?
   const { Page } = getModels();
   const item = await Page.findOne({ _id: id, tenantId: DEFAULT_TENANT_ID });
   if (!item) throw new AuthError('Page not found', 404);
+
+  requireDescendantsStayAvailable(item._id.toString(), { status: 'draft' }, await loadPagePathNodes());
 
   item.status = 'draft';
   await item.save();
@@ -512,6 +563,7 @@ export async function publishPage(
         publishedAt: input.publishedAt ?? null,
         scheduledAt: null,
       });
+  await requirePagePlacement(item._id.toString(), item.parentId?.toString() ?? null, next);
   const unset: Record<string, 1> = {};
   applyPublication(item, next, unset);
   await item.save();
@@ -589,7 +641,10 @@ export async function restorePageRevision(
     });
     if (existing) throw new AuthError('Page slug already exists', 409);
   }
-  await requireParent(id, snapshot.parentId);
+  const availability = snapshot.status === 'scheduled' && snapshot.scheduledAt
+    ? normalizePublication({ status: 'scheduled', scheduledAt: snapshot.scheduledAt })
+    : snapshot;
+  await requirePagePlacement(item._id.toString(), snapshot.parentId, availability);
 
   item.title = snapshot.title;
   item.slug = snapshot.slug;
